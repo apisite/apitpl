@@ -1,26 +1,28 @@
-
-cloc|github.com/AlDanial/cloc v 1.82  T=0.01 s (1245.4 files/s, 115270.7 lines/s)
+cloc|github.com/AlDanial/cloc v 2.04  T=0.03 s (694.1 files/s, 69348.6 lines/s)
 --- | ---
 
 File|blank|comment|code
 :-------|-------:|-------:|-------:
-./apitpl.go|28|21|219
-./ginapitpl/ginapitpl_test.go|19|4|201
-./lookupfs/lookupfs.go|37|33|178
-./lookupfs/example_test.go|10|19|93
-./ginapitpl/ginapitpl.go|17|14|77
-./example_http_test.go|17|10|75
-./ginapitpl/example_test.go|18|28|67
-./lookupfs/lookupfs_test.go|9|3|67
-./apitpl_test.go|11|1|57
-./example_execute_test.go|9|7|42
-./ginapitpl/samplemeta/meta.go|9|9|39
-./ginapitpl/samplemeta/meta_test.go|10|0|39
-./samplemeta/meta_test.go|6|0|38
-./testdata/static.go|4|5|23
-./samplemeta/meta.go|12|14|20
+./httptpl/httptpl_test.go|18|1|191
+./apitpl.go|22|21|182
+./lookupfs/lookupfs.go|17|19|162
+./lookupfs/lookupfs_test.go|14|2|142
+./render_test.go|12|0|134
+./httptpl/httptpl.go|11|12|116
+./httptpl/errors_test.go|8|0|109
+./isolation_test.go|8|3|105
+./apitpl_test.go|11|1|100
+./httptpl/isolation_test.go|7|3|92
+./lookupfs/example_test.go|10|19|88
+./httptpl/example_test.go|17|27|62
+./httptpl/route_test.go|5|0|60
+./httptpl/meta_test.go|10|0|49
+./httptpl/meta.go|12|11|39
+./example_http_test.go|6|7|34
+./example_execute_test.go|8|7|29
+./meta_test.go|3|0|21
 ./.loc.svg|3|0|20
-./ginapitpl/samplemeta/data.go|3|3|17
+./meta.go|7|8|12
 ./lookupfs/example_embedded_test.go|0|0|1
 --------|--------|--------|--------
-SUM:|222|171|1273
+SUM:|209|141|1748

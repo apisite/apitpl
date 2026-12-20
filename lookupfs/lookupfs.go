@@ -3,18 +3,14 @@
 package lookupfs
 
 import (
-	"github.com/pkg/errors"
+	"fmt"
 	"io/fs"
-	"io/ioutil"
-//	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
-
-// codebeat:disable[TOO_MANY_IVARS]
 
 // Config holds config variables and its defaults
 type Config struct {
@@ -29,26 +25,15 @@ type Config struct {
 	HidePrefix string `long:"hide_prefix" default:"." description:"Treat files with this prefix as hidden"`
 }
 
-// codebeat:enable[TOO_MANY_IVARS]
+// Native paths include the configured root, which may be absolute.
+type nativeFS string
 
-type defaultFS struct{}
-
-func (dfs defaultFS) Walk(path string, wf fs.WalkDirFunc) error {
-	return fs.WalkDir(dfs, path, wf)
-}
-
-func (dfs defaultFS) Open(name string) (fs.File, error) {
-	f, err := os.Open(name)
+func (root nativeFS) Open(name string) (fs.File, error) {
+	rel, err := filepath.Rel(string(root), name)
 	if err != nil {
-		return nil, err // TODO: What with mapDirOpenError(err, fullName)?
+		return nil, err
 	}
-	return f, nil
-}
-
-// FileSystem holds all of used filesystem access methods
-type FileSystem interface {
-//	Walk(root string, walkFn filepath.WalkFunc) error
-	Open(name string) (fs.File, error)
+	return os.OpenInRoot(string(root), rel)
 }
 
 // File holds file metadata
@@ -60,7 +45,7 @@ type File struct {
 // LookupFileSystem holds filesystem with template lookup functionality
 type LookupFileSystem struct {
 	config   Config
-	fs       FileSystem
+	fs       fs.FS
 	Includes map[string]File
 	Layouts  map[string]File
 	Pages    map[string]File
@@ -68,9 +53,10 @@ type LookupFileSystem struct {
 
 // New creates LookupFileSystem
 func New(cfg Config) *LookupFileSystem {
+	cfg.Root = filepath.Clean(cfg.Root)
 	return &LookupFileSystem{
 		config:   cfg,
-		fs:       defaultFS{},
+		fs:       nativeFS(cfg.Root),
 		Includes: map[string]File{},
 		Layouts:  map[string]File{},
 		Pages:    map[string]File{},
@@ -78,8 +64,8 @@ func New(cfg Config) *LookupFileSystem {
 }
 
 // FileSystem changes filesystem access object
-func (lfs *LookupFileSystem) FileSystem(fs FileSystem) *LookupFileSystem {
-	lfs.fs = fs
+func (lfs *LookupFileSystem) FileSystem(fsys fs.FS) *LookupFileSystem {
+	lfs.fs = fsys
 	return lfs
 }
 
@@ -104,145 +90,109 @@ func (lfs LookupFileSystem) PageNames(hide bool) []string {
 	return mapKeys(lfs.Pages, lfs.config.HidePrefix, hide)
 }
 
-// LookupAll scan filesystem for includes,pages and layouts
-func (lfs *LookupFileSystem) LookupAll() (err error) {
-	if lfs.config.UseSuffix {
-		err = lfs.lookupFilesBySuffix()
+// LookupAll replaces the file lists only after a successful scan.
+func (lfs *LookupFileSystem) LookupAll() error {
+	cfg := lfs.config
+	next := New(cfg).FileSystem(lfs.fs)
+	if cfg.UseSuffix {
+		if err := next.walk("", nil); err != nil {
+			return fmt.Errorf("templates walk failed: %w", err)
+		}
 	} else {
-		err = lfs.lookupFilesByPrefix()
-	}
-	if err == nil {
-		if _, ok := lfs.Layouts[lfs.DefaultLayout()]; !ok {
-			err = errors.Errorf("default layout (%s) does not exists", lfs.DefaultLayout())
+		if cfg.Includes != "" {
+			if err := next.walk(cfg.Includes, next.Includes); err != nil {
+				return fmt.Errorf("includes walk failed: %w", err)
+			}
+		}
+		if err := next.walk(cfg.Layouts, next.Layouts); err != nil {
+			return fmt.Errorf("layouts walk failed: %w", err)
+		}
+		if err := next.walk(cfg.Pages, nil); err != nil {
+			return fmt.Errorf("pages walk failed: %w", err)
 		}
 	}
-	return
+	// Includes share a template namespace with every page and layout.
+	for name, inc := range next.Includes {
+		for _, files := range []map[string]File{next.Pages, next.Layouts} {
+			if other, ok := files[name]; ok {
+				return fmt.Errorf("duplicate template %q: %s and %s", name, inc.Path, other.Path)
+			}
+		}
+	}
+	if _, ok := next.Layouts[cfg.DefLayout]; !ok {
+		return fmt.Errorf("default layout (%s) does not exist", cfg.DefLayout)
+	}
+	*lfs = *next
+	return nil
 }
 
-// ReadFile reads file via filesystem method
+// ReadFile reads a template from the configured filesystem.
 func (lfs LookupFileSystem) ReadFile(name string) (string, error) {
-	f, err := lfs.fs.Open(name)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	b, err := ioutil.ReadAll(f)
-	if err != nil {
-		return "", err
-	}
-	s := string(b)
-	return s, nil
+	b, err := fs.ReadFile(lfs.fs, name)
+	return string(b), err
 }
 
-func (lfs LookupFileSystem) walk(tag, prefix string, files map[string]File) (err error) {
-
-	root := filepath.Join(lfs.config.Root, prefix)
-	err = fs.WalkDir(lfs.fs, root, func(path string, f fs.DirEntry, err error) error {
+// A nil destination selects pages and, in suffix mode, classifies each file.
+func (lfs *LookupFileSystem) walk(dir string, dest map[string]File) error {
+	cfg := lfs.config
+	root := filepath.ToSlash(filepath.Join(cfg.Root, dir))
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	return fs.WalkDir(lfs.fs, root, func(path string, f fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if f.IsDir() {
+		if f.IsDir() || !strings.HasSuffix(f.Name(), cfg.Ext) {
 			return nil
 		}
-
-		// Remove root prefix and ext suffix
-		name := strings.TrimPrefix(strings.TrimSuffix(path, lfs.config.Ext), root)
-
-		// Convert filepath to uri if system is non-POSIX
-		name = filepath.ToSlash(name)
-
-		// Do not end with an index
-		name = strings.TrimSuffix(name, lfs.config.Index)
-
-		// Replace /__ with /: (':' used for params in gin)
-		name = strings.ReplaceAll(name, "/__", "/:")
-
-		// Do not begin with a slash
-		if name != "/" {
-			name = strings.TrimPrefix(name, "/")
+		name := strings.TrimSuffix(strings.TrimPrefix(path, prefix), cfg.Ext)
+		files := dest
+		switch {
+		case cfg.UseSuffix && cfg.Includes != "" && strings.HasSuffix(name, cfg.Includes):
+			files, name = lfs.Includes, strings.TrimSuffix(name, cfg.Includes)
+		case cfg.UseSuffix && strings.HasSuffix(name, cfg.Layouts):
+			files, name = lfs.Layouts, strings.TrimSuffix(name, cfg.Layouts)
+		case dest == nil:
+			files, name = lfs.Pages, lfs.pageName(name)
 		}
-
-		//fmt.Printf("Found %s -> %s\n", name, path)
-		info,_ := f.Info()
+		if prev, ok := files[name]; ok {
+			return fmt.Errorf("duplicate template %q: %s and %s", name, prev.Path, path)
+		}
+		info, err := f.Info()
+		if err != nil {
+			return err
+		}
 		files[name] = File{Path: path, ModTime: info.ModTime()}
 		return nil
 	})
-	if err != nil {
-		return errors.Wrap(err, tag+" walk failed")
-	}
-	return nil
 }
 
-func (lfs *LookupFileSystem) lookupFilesByPrefix() (err error) {
-
-	if lfs.config.Includes != "" {
-		if err = lfs.walk("includes", lfs.config.Includes, lfs.Includes); err != nil {
-			return
+func (lfs LookupFileSystem) pageName(name string) string {
+	parts := strings.Split(name, "/")
+	last := len(parts) - 1
+	if parts[last] == lfs.config.Index {
+		parts[last] = ""
+	}
+	for i, part := range parts {
+		if param, ok := strings.CutPrefix(part, "__"); ok {
+			parts[i] = "{" + param + "}"
 		}
 	}
-	if err = lfs.walk("layouts", lfs.config.Layouts, lfs.Layouts); err != nil {
-		return
+	if len(parts) == 1 && parts[0] == "" {
+		return "/"
 	}
-	if err = lfs.walk("pages", lfs.config.Pages, lfs.Pages); err != nil {
-		return
-	}
-
-	return
-}
-
-func (lfs *LookupFileSystem) lookupFilesBySuffix() (err error) {
-
-	err = fs.WalkDir(lfs.fs, lfs.config.Root, func(path string, f fs.DirEntry, err error) error {
-		if err != nil {
-			return errors.Wrap(err, "walk error")
-		}
-		if f.IsDir() {
-			return nil
-		}
-
-		// Remove root prefix and ext suffix
-		name := strings.TrimPrefix(strings.TrimSuffix(path, lfs.config.Ext), lfs.config.Root)
-
-		// Convert filepath to uri if system is non-POSIX
-		name = filepath.ToSlash(name)
-
-		// Replace /__ with /: (':' used for params in gin)
-		name = strings.ReplaceAll(name, "/__", "/:")
-
-		// Do not begin with a slash
-		if name != "/" {
-			name = strings.TrimPrefix(name, "/")
-		}
-
-		info,_ := f.Info()
-		value := File{Path: path, ModTime: info.ModTime()}
-		if strings.HasSuffix(name, lfs.config.Includes) {
-			lfs.Includes[strings.TrimSuffix(name, lfs.config.Includes)] = value
-		} else if strings.HasSuffix(name, lfs.config.Layouts) {
-			lfs.Layouts[strings.TrimSuffix(name, lfs.config.Layouts)] = value
-		} else {
-			// only page templates must be here
-			// no suffixes => no checking
-			lfs.Pages[name] = value
-		}
-		return nil
-	})
-	if err != nil {
-		return errors.Wrap(err, "walk failed")
-	}
-	return nil
+	return strings.Join(parts, "/")
 }
 
 // mapKeys returns sorted map keys
 func mapKeys(m map[string]File, prefix string, hide bool) []string {
 	var keys []string // len depends on hide
 	for k := range m {
-		if hide && (strings.HasPrefix(k, prefix) || strings.Contains(k, "/"+prefix)) {
+		if hide && prefix != "" && (strings.HasPrefix(k, prefix) || strings.Contains(k, "/"+prefix)) {
 			// Skip hidden pages
 			continue
 		}
 		keys = append(keys, k)
 	}
-	sort.StringSlice(keys).Sort()
+	sort.Strings(keys)
 	return keys
 }

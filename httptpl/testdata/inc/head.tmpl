@@ -1,0 +1,6 @@
+{{/*
+    Page <head> block
+
+*/ -}}
+{{ if and .Error (not .Title) }}{{ printf "Error %d: Sorry" .Status | .SetTitle }}{{ end -}}
+<title>{{ or .Title "Default title" }}</title>

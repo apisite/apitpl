@@ -3,12 +3,16 @@ name: default
 
 steps:
   - name: testing
-    image: golang:1.12
+    image: golang:1.26
     pull: true
     commands:
-      - go test -v -race -coverprofile=coverage.out -covermode=atomic ./... ./ginapitpl/...
-      - go vet ./... ./ginapitpl/...
-      - curl -s https://codecov.io/bash | bash
+      - go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+      - go vet ./...
+  - name: coverage
+    image: python:3.12
     environment:
       CODECOV_TOKEN:
         from_secret: my-codecov-token
+    commands:
+      - pip install --no-cache-dir codecov-cli==11.3.2
+      - codecovcli upload-process --disable-search -f coverage.out

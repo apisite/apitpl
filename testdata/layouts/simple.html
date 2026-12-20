@@ -1,4 +1,4 @@
-{{ if .Error }}{{ if not .Title }}{{ printf "Error %d: Sorry" .Status | .SetTitle }}{{ end }}{{ end -}}
+{{ if and .Error (not .Title) }}{{ .SetTitle "Error" }}{{ end -}}
 <title>{{ or .Title "Default title" }}</title>
 {{ if .Error }}{{ .Error }}
 {{ else}}=={{ content }}==

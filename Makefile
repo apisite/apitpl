@@ -3,7 +3,7 @@
 SHELL       = /bin/bash
 CFG         = .env
 GO         ?= go
-SOURCES    ?= *.go */*.go */*/*.go
+SOURCES    ?= *.go */*.go
 
 # ------------------------------------------------------------------------------
 
@@ -22,7 +22,7 @@ all: help
 ## Run linters
 lint:
 	golint ./...
-	golangci-lint run ./... ./ginapitpl/...
+	golangci-lint run ./...
 
 ## Run tests and fill coverage.out
 cov: coverage.out

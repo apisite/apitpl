@@ -2,9 +2,7 @@ package lookupfs
 
 import (
 	"fmt"
-	"io"
-	"io/ioutil"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -17,25 +15,20 @@ type templateFile struct {
 }
 
 func createTestDir(ext string, files []templateFile) string {
-	dir, err := ioutil.TempDir("", "template")
+	dir, err := os.MkdirTemp("", "template")
 	if err != nil {
-		log.Fatal(err)
+		panic(err)
 	}
 	for _, file := range files {
 		subpath := filepath.Join(file.dirs...)
 		path := filepath.Join(dir, subpath)
 		err := os.MkdirAll(path, os.ModePerm)
 		if err != nil {
-			log.Fatal(err)
+			panic(err)
 		}
-		f, err := os.Create(filepath.Join(path, file.name+ext))
+		err = os.WriteFile(filepath.Join(path, file.name+ext), []byte(file.contents), 0600)
 		if err != nil {
-			log.Fatal(err)
-		}
-		defer f.Close()
-		_, err = io.WriteString(f, file.contents)
-		if err != nil {
-			log.Fatal(err)
+			panic(err)
 		}
 	}
 	return dir
@@ -69,7 +62,8 @@ func Example_lookupAllByPrefix() {
 	fs := New(cfg)
 	err := fs.LookupAll()
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("Find templates", "error", err)
+		return
 	}
 	fmt.Printf("includes: %v\n", fs.IncludeNames())
 	fmt.Printf("layouts: %v\n", fs.LayoutNames())
@@ -110,7 +104,8 @@ func Example_lookupAllBySuffix() {
 	fs := New(cfg)
 	err := fs.LookupAll()
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("Find templates", "error", err)
+		return
 	}
 	fmt.Printf("includes: %v\n", fs.IncludeNames())
 	fmt.Printf("layouts: %v\n", fs.LayoutNames())

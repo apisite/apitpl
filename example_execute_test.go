@@ -1,17 +1,12 @@
 package apitpl_test
 
 import (
-	"bytes"
 	"embed"
-	"io/fs"
-	"html/template"
-	"log"
+	"log/slog"
 	"os"
 
 	"github.com/apisite/apitpl"
 	"github.com/apisite/apitpl/lookupfs"
-
-	"github.com/apisite/apitpl/samplemeta"
 )
 
 //go:embed testdata/*
@@ -24,30 +19,21 @@ func Example_execute() {
 	const bufferSize int = 64
 
 	cfg := lookupfs.Config{
-		Includes:  "inc_minimal",
+		Root:      "testdata",
+		Includes:  "includes",
 		Layouts:   "layouts",
 		Pages:     "pages",
 		Ext:       ".html",
 		DefLayout: "default",
 	}
-	embedDirFS,_ := fs.Sub(embedFS, "testdata")
-	tfs, err := apitpl.New(bufferSize).
-		LookupFS(lookupfs.New(cfg).
-			FileSystem(embedDirFS)).
-		Parse()
+	tfs, err := apitpl.New(bufferSize).LookupFS(lookupfs.New(cfg).FileSystem(embedFS)).Parse()
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("Parse templates", "error", err)
+		return
 	}
-	var b bytes.Buffer
-	page := &samplemeta.Meta{}
-	page.SetLayout("default")
-	err = tfs.Execute(&b, "subdir3/page", template.FuncMap{}, page)
-	if err != nil {
-		log.Fatal(err)
-	}
-	_, err = b.WriteTo(os.Stdout)
-	if err != nil {
-		log.Fatal(err)
+	if err := tfs.Execute(os.Stdout, "subdir3/page", nil, apitpl.NewMeta()); err != nil {
+		slog.Error("Render page", "error", err)
+		return
 	}
 
 	// Output:

@@ -1,268 +1,225 @@
-// Package apitpl implements template engine
-// which renders templates by executing them 2 times, one for content and another one for layout.
+// Package apitpl renders a page and its optional layout with html/template.
 package apitpl
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"github.com/pkg/errors"
 	"html/template"
 	"io"
+	"maps"
 
 	"github.com/oxtoacart/bpool"
 
 	"github.com/apisite/apitpl/lookupfs"
 )
 
-// codebeat:disable[TOO_MANY_IVARS]
-
-// TemplateService holds templates data & methods
-type TemplateService struct {
-	lfs              *lookupfs.LookupFileSystem
-	funcMap          template.FuncMap
-	layouts          map[string]*template.Template
-	pages            map[string]*template.Template
-	baseTemplate     *template.Template
-	bufPool          *bpool.BufferPool
-	useCustomContent bool
-	parseAlways      bool
-}
-
-// codebeat:enable[TOO_MANY_IVARS]
-
-// New creates TemplateService with BufferPool of given size
-func New(size int) (tfs *TemplateService) {
-	tfs = &TemplateService{
-		funcMap: template.FuncMap{
-			"content": func() string { return "" },
-		},
-		bufPool: bpool.NewBufferPool(size),
-	}
-	return tfs
-}
-
-// LookupFS sets lookup filesystem
-func (tfs *TemplateService) LookupFS(fs *lookupfs.LookupFileSystem) *TemplateService {
-	tfs.lfs = fs
-	return tfs
-}
-
-// ParseAlways disables template caching
-func (tfs *TemplateService) ParseAlways(flag bool) *TemplateService {
-	tfs.parseAlways = flag
-	return tfs
-}
-
-// Funcs loads initial funcmap
-func (tfs *TemplateService) Funcs(funcMap template.FuncMap) *TemplateService {
-	for k, v := range funcMap {
-		tfs.funcMap[k] = v
-		if k == "content" {
-			tfs.useCustomContent = true
-		}
-	}
-	return tfs
-}
-
-// PageNames returns page names for router setup
-func (tfs TemplateService) PageNames(hide bool) []string {
-	return tfs.lfs.PageNames(hide)
-}
-
-// Parse parses all of service templates
-func (tfs *TemplateService) Parse() (*TemplateService, error) {
-
-	err := tfs.lfs.LookupAll()
-	if err != nil {
-		return nil, err
-	}
-
-	includes, err := tfs.parseIncludes(tfs.lfs.Includes)
-	if err != nil {
-		return nil, err
-	}
-
-	layouts, err := tfs.parseTemplates(includes, tfs.lfs.Layouts)
-	if err != nil {
-		return nil, err
-	}
-
-	pages, err := tfs.parseTemplates(includes, tfs.lfs.Pages)
-	if err != nil {
-		return nil, err
-	}
-
-	tfs.baseTemplate = includes
-	tfs.layouts = *layouts
-	tfs.pages = *pages
-	return tfs, nil
-}
-
-// parseIncludes parses included templates
-func (tfs TemplateService) parseIncludes(items map[string]lookupfs.File) (*template.Template, error) {
-	var t *template.Template
-
-	for k, f := range items {
-		s, err := tfs.lfs.ReadFile(f.Path)
-		if err != nil {
-			return nil, err
-		}
-		var tmpl *template.Template
-		if t == nil {
-			t = template.New(k)
-			tmpl = t
-		} else {
-			tmpl = t.New(k)
-		}
-		_, err = tmpl.Funcs(tfs.funcMap).Parse(s)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return t, nil
-}
-
-// parseTemplates parses all page & layout templates
-func (tfs TemplateService) parseTemplates(includes *template.Template, items map[string]lookupfs.File) (*map[string]*template.Template, error) {
-	templates := map[string]*template.Template{}
-	for k, f := range items {
-		tmpl, err := tfs.parseTemplate(includes, k, f)
-		if err != nil {
-			return nil, errors.Wrap(err, "parse template")
-		}
-		templates[k] = tmpl
-	}
-	return &templates, nil
-}
-
-// parseTemplate parses single template
-func (tfs TemplateService) parseTemplate(includes *template.Template, k string, f lookupfs.File) (*template.Template, error) {
-	s, err := tfs.lfs.ReadFile(f.Path)
-	if err != nil {
-		return nil, err
-	}
-	t := includes
-	var tmpl *template.Template
-	if t == nil {
-		tmpl = template.New(k)
-	} else {
-		tmpl, err = t.Clone()
-		if err != nil {
-			return nil, err
-		}
-		tmpl = tmpl.New(k)
-	}
-	_, err = tmpl.Funcs(tfs.funcMap).Parse(s)
-	return tmpl, err
-}
-
-func (tfs TemplateService) parseTemplateWithDeps(items map[string]lookupfs.File, name string) (*template.Template, error) {
-	includes, err := tfs.parseIncludes(tfs.lfs.Includes)
-	if err != nil {
-		return nil, err
-	}
-	f, ok := items[name]
-	if !ok {
-		err := fmt.Errorf("page %s does not exists", name)
-		return nil, err
-	}
-	return tfs.parseTemplate(includes, name, f)
-}
-
-// MetaData holds template metadata access methods
+// MetaData carries the page's layout choice and errors to the layout.
 type MetaData interface {
-	Error() error   // Template exec error
-	SetError(error) // Store unhandler template error
-	Layout() string // Return layout name
+	Error() error
+	SetError(error)
+	Layout() string
 }
 
-// Execute renders page content and layout
-func (tfs TemplateService) Execute(wr io.Writer, name string, funcs template.FuncMap, data MetaData) error {
-	return tfs.Render(wr, funcs, data, tfs.RenderContent(name, funcs, data))
+// RaisedError is an intentional page abort with a message for the layout.
+type RaisedError struct{ Message string }
+
+func (e *RaisedError) Error() string { return e.Message }
+
+// ErrRedirect stops rendering before the layout runs.
+var ErrRedirect = errors.New("Abort with redirect")
+
+// TemplateService supports concurrent rendering after configuration and Parse.
+// Cached templates are prototypes. Only their clones may be executed.
+type TemplateService struct {
+	source      *lookupfs.LookupFileSystem
+	prototypes  template.FuncMap
+	pool        *bpool.BufferPool
+	parseAlways bool
+	parsedTemplates
 }
 
-// RenderContent renders page content
-func (tfs TemplateService) RenderContent(name string, funcs template.FuncMap, data MetaData) *bytes.Buffer {
-	var tmpl *template.Template
-	var err error
-	if tfs.parseAlways {
-		tmpl, err = tfs.parseTemplateWithDeps(tfs.lfs.Pages, name)
-		if err != nil {
-			data.SetError(err)
-			return nil
-		}
-	} else {
-		var ok bool
-		tmpl, ok = tfs.pages[name] // TODO: tfs.Lookup(tfs.pages, name)
-		if !ok {
-			err = fmt.Errorf("page %s does not exists", name)
-			data.SetError(err)
-			return nil
-		}
+type parsedTemplates struct {
+	funcs          template.FuncMap
+	lfs            lookupfs.LookupFileSystem
+	layouts, pages map[string]*template.Template
+}
+
+// New creates an engine that retains at most size unused buffers.
+func New(size int) *TemplateService {
+	return &TemplateService{prototypes: make(template.FuncMap), pool: bpool.NewBufferPool(size)}
+}
+
+// LookupFS sets the filesystem and discovery rules used by Parse.
+func (s *TemplateService) LookupFS(fs *lookupfs.LookupFileSystem) *TemplateService {
+	s.source = fs
+	return s
+}
+
+// ParseAlways reparses existing files on each execution.
+func (s *TemplateService) ParseAlways(enabled bool) *TemplateService {
+	s.parseAlways = enabled
+	return s
+}
+
+// Funcs registers helpers and request function prototypes for the next Parse.
+func (s *TemplateService) Funcs(funcs template.FuncMap) *TemplateService {
+	maps.Copy(s.prototypes, funcs)
+	return s
+}
+
+// PageNames returns sorted names, optionally excluding hidden pages.
+func (s *TemplateService) PageNames(hide bool) []string {
+	return s.lfs.PageNames(hide)
+}
+
+// Parse publishes the file lists and prototypes only after the entire tree
+// parses successfully. Finish parsing before serving requests.
+func (s *TemplateService) Parse() (*TemplateService, error) {
+	if s.source == nil {
+		return nil, errors.New("missing template filesystem")
 	}
-	buf := tfs.bufPool.Get()
-	err = tmpl.Funcs(funcs).ExecuteTemplate(buf, name, data)
+	next := parsedTemplates{lfs: *s.source, funcs: maps.Clone(s.prototypes)}
+	if err := next.lfs.LookupAll(); err != nil {
+		return nil, err
+	}
+	base, err := next.parseIncludes()
 	if err != nil {
-		tfs.bufPool.Put(buf)
-		data.SetError(err)
-		return nil
+		return nil, err
 	}
-	return buf
+	next.layouts, err = next.parseTemplates(base, next.lfs.Layouts)
+	if err != nil {
+		return nil, err
+	}
+	next.pages, err = next.parseTemplates(base, next.lfs.Pages)
+	if err != nil {
+		return nil, err
+	}
+	*s.source, s.parsedTemplates = next.lfs, next
+	return s, nil
 }
 
-// layout returns metadata layout (if exists) or default layout otherwise
-func (tfs TemplateService) layout(name string, data MetaData) *template.Template {
-	tmpl, ok := tfs.layouts[name]
-	if !ok {
-		err := fmt.Errorf("layout %s does not exist", name)
-		data.SetError(err)
-		tmpl = tfs.layouts[tfs.lfs.DefaultLayout()]
-	}
-	return tmpl
-}
-
-// Render renders layout with prepared content
-func (tfs TemplateService) Render(w io.Writer, funcs template.FuncMap, data MetaData, content *bytes.Buffer) (err error) {
-
-	name := data.Layout()
-	if name == "" {
-		// No layout needed
-		if content != nil {
-			_, err := content.WriteTo(w)
-			tfs.bufPool.Put(content)
-			if err != nil {
-				data.SetError(err)
-			}
+// The shared include prototype is never executed.
+func (s *parsedTemplates) parseIncludes() (*template.Template, error) {
+	base := template.New("").Funcs(template.FuncMap{"content": func() template.HTML { return "" }}).Funcs(s.funcs)
+	for _, name := range s.lfs.IncludeNames() {
+		if _, err := s.parseTemplate(base, name, s.lfs.Includes[name]); err != nil {
+			return nil, err
 		}
-		return nil
 	}
-	var tmpl *template.Template
-	if tfs.parseAlways {
+	return base, nil
+}
+
+func (s *parsedTemplates) parseTemplates(base *template.Template, files map[string]lookupfs.File) (map[string]*template.Template, error) {
+	result := make(map[string]*template.Template, len(files))
+	for name, f := range files {
+		t, err := s.cloneAndParse(base, name, f)
+		if err != nil {
+			return nil, err
+		}
+		result[name] = t
+	}
+	return result, nil
+}
+
+func (s *parsedTemplates) cloneAndParse(base *template.Template, name string, f lookupfs.File) (*template.Template, error) {
+	t, err := base.Clone()
+	if err != nil {
+		return nil, err
+	}
+	return s.parseTemplate(t, name, f)
+}
+
+func (s *parsedTemplates) parseTemplate(t *template.Template, name string, f lookupfs.File) (*template.Template, error) {
+	src, err := s.lfs.ReadFile(f.Path)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := t.New(name).Parse(src)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", f.Path, err)
+	}
+	return parsed, nil
+}
+
+func (s *parsedTemplates) load(base *template.Template, name, kind string, cache map[string]*template.Template, files map[string]lookupfs.File) (*template.Template, error) {
+	if cache[name] == nil {
+		return nil, fmt.Errorf("%s %s does not exist", kind, name)
+	}
+	if base != nil {
+		return s.cloneAndParse(base, name, files[name])
+	}
+	return cache[name].Clone()
+}
+
+// Execute renders into a private buffer and writes the completed result once.
+// In a layout, the built-in {{content}} returns the rendered page as template.HTML.
+// Page errors are available to the layout through data.Error. Without a layout
+// they are returned directly. Redirects, layout execution and write failures
+// are returned to the caller. Give concurrent requests distinct data and writers.
+func (s *TemplateService) Execute(w io.Writer, name string, funcs template.FuncMap, data MetaData) error {
+	var base *template.Template
+	if s.pages == nil {
+		return errors.New("templates have not been parsed")
+	}
+	if s.parseAlways {
 		var err error
-		tmpl, err = tfs.parseTemplateWithDeps(tfs.lfs.Layouts, name)
+		base, err = s.parseIncludes()
 		if err != nil {
-			data.SetError(err)
-			// TODO: parse default layout?
-			tmpl = tfs.layouts[tfs.lfs.DefaultLayout()]
+			return err
 		}
-	} else {
-		tmpl = tfs.layout(name, data)
 	}
-	buf := tfs.bufPool.Get()
-	defer tfs.bufPool.Put(buf)
-	if !tfs.useCustomContent && content != nil {
-		funcs["content"] = func() string { return content.String() }
-	}
-	err = tmpl.Funcs(funcs).ExecuteTemplate(buf, name, data)
-	if content != nil {
-		tfs.bufPool.Put(content)
+	buf := s.pool.Get()
+	defer s.pool.Put(buf)
+	page, err := s.load(base, name, "page", s.pages, s.lfs.Pages)
+	if err == nil {
+		err = page.Funcs(funcs).Execute(buf, data)
 	}
 	if err != nil {
-		return errors.Wrap(err, "exec layout")
+		if errors.Is(err, ErrRedirect) || data.Layout() == "" {
+			return err
+		}
+		// Keep the template execution trace out of the public error message.
+		var raised *RaisedError
+		if errors.As(err, &raised) {
+			err = raised
+		}
+		data.SetError(err)
+		buf.Reset()
 	}
-	_, err = buf.WriteTo(w)
+	if layout := data.Layout(); layout != "" {
+		if err := s.renderLayout(buf, base, layout, funcs, data); err != nil {
+			return err
+		}
+	}
+	n, err := w.Write(buf.Bytes())
+	if err == nil && n != buf.Len() {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
-		return errors.Wrap(err, "exec layout write")
+		return fmt.Errorf("write page: %w", err)
+	}
+	return nil
+}
+
+func (s *parsedTemplates) renderLayout(buf *bytes.Buffer, base *template.Template, name string, funcs template.FuncMap, data MetaData) error {
+	layout, err := s.load(base, name, "layout", s.layouts, s.lfs.Layouts)
+	if err != nil {
+		data.SetError(err)
+		layout, err = s.layouts[s.lfs.DefaultLayout()].Clone()
+		if err != nil {
+			return fmt.Errorf("clone default layout: %w", err)
+		}
+	}
+	layout.Funcs(funcs)
+	if _, custom := s.funcs["content"]; !custom {
+		// Copy before reusing the page buffer for the layout.
+		content := template.HTML(buf.String()) // #nosec G203 -- Only html/template output reaches this buffer. Failed pages are discarded.
+		layout.Funcs(template.FuncMap{"content": func() template.HTML { return content }})
+	}
+	buf.Reset()
+	if err := layout.Execute(buf, data); err != nil {
+		return fmt.Errorf("exec layout: %w", err)
 	}
 	return nil
 }

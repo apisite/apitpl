@@ -1,2 +1,2 @@
-{{ .SetTitle "Template title" }}
+{{ if not .Title }}{{ .SetTitle "Template title" }}{{ end }}
 page2 here ({{ template "subdir1/inc" .}})

@@ -1,0 +1,11 @@
+<html>
+<head>
+  {{ template "head" . -}}
+</head>
+<body>
+    {{ if .Error }}{{ .ErrorMessage }}
+    {{ else}}{{ content -}}
+    {{ end -}}
+  {{ template "foot" . -}}
+</body>
+</html>

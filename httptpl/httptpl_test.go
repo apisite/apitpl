@@ -1,4 +1,4 @@
-package ginapitpl
+package httptpl_test
 
 import (
 	"fmt"
@@ -7,15 +7,14 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	mapper "github.com/birkirb/loggers-mapper-logrus"
-	"github.com/gin-gonic/gin"
-	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/LeKovr/go-kit/config"
+
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/apisite/apitpl"
+	"github.com/apisite/apitpl/httptpl"
 	"github.com/apisite/apitpl/lookupfs"
-
-	"github.com/apisite/apitpl/ginapitpl/samplemeta"
 )
 
 func TestRender(t *testing.T) {
@@ -152,7 +151,7 @@ URL: /my/777/hello<br />
 </html>
 `,
 	}
-	r := mkRouter()
+	r := mkRouter(t)
 
 	for k, v := range want {
 
@@ -162,63 +161,50 @@ URL: /my/777/hello<br />
 		r.ServeHTTP(resp, req)
 		got := fmt.Sprintf("%d\n%s\n%s", resp.Code, resp.Header().Get("Content-Type"), resp.Body.String())
 		assert.Equal(t, v, got, fmt.Sprintf("Request for %s", k))
-		//fmt.Println(got)
 	}
 
 }
 
-func mkRouter() *gin.Engine {
+func TestFooterEscapesRequestURL(t *testing.T) {
+	w := httptest.NewRecorder()
+	mkRouter(t).ServeHTTP(w, httptest.NewRequest("GET", "/page?q=<b>&wide=on", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "URL: /page?q=&lt;b&gt;&amp;wide=on<br />")
+}
+
+func TestConflictingRoutes(t *testing.T) {
+	cfg, err := config.Defaults(lookupfs.Config{Root: "testdata"})
+	require.NoError(t, err)
+	funcs := make(template.FuncMap)
+	setProtoFuncs(funcs)
+	pages, err := apitpl.New(1).Funcs(funcs).LookupFS(lookupfs.New(cfg)).Parse()
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /blog/my/{person}/hello", http.NotFound)
+	require.ErrorContains(t, httptpl.New(nil, pages).Route("/blog", mux), "register template route")
+}
+
+func mkRouter(t *testing.T) *http.ServeMux {
+	t.Helper()
 
 	// BufferPool size for rendered templates
 	const bufferSize int = 64
 
-	l, _ := test.NewNullLogger()
-	log := mapper.NewLogger(l)
-
 	allFuncs := make(template.FuncMap)
-	allFuncs["HTML"] = func(s string) template.HTML {
-		return template.HTML(s)
-	}
 	setProtoFuncs(allFuncs)
 
-	cfg := lookupfs.Config{
-		Includes:   "inc",
-		Layouts:    "layout",
-		Pages:      "page",
-		Ext:        ".tmpl",
-		DefLayout:  "default",
-		Index:      "index",
-		Root:       "./testdata",
-		HidePrefix: ".",
-	}
+	cfg, err := config.Defaults(lookupfs.Config{Root: "testdata"})
+	require.NoError(t, err)
 	fs := lookupfs.New(cfg)
 	tfs, err := apitpl.New(bufferSize).Funcs(allFuncs).LookupFS(fs).Parse()
-	if err != nil {
-		log.Fatal(err)
-	}
-	gintpl := New(log, tfs)
-	gintpl.RequestHandler = func(ctx *gin.Context, funcs template.FuncMap) MetaData {
-		setRequestFuncs(funcs, ctx)
-		page := samplemeta.NewMeta(http.StatusOK, "text/html; charset=utf-8")
-		return page
+	require.NoError(t, err)
+	handler := httptpl.New(nil, tfs)
+	handler.RequestHandler = func(req *http.Request, funcs template.FuncMap) httptpl.MetaData {
+		setRequestFuncs(funcs, req)
+		return httptpl.NewMeta(http.StatusOK, "text/html; charset=utf-8")
 	}
 
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.Default()
-	gintpl.Route("", r)
+	r := http.NewServeMux()
+	require.NoError(t, handler.Route("", r))
 	return r
-}
-
-// setProtoFuncs appends function templates and not related to request functions to funcs
-func setProtoFuncs(funcs template.FuncMap) {
-	funcs["data"] = func() interface{} { return nil }
-	funcs["request"] = func() interface{} { return nil }
-	funcs["param"] = func(key string) string { return "" }
-}
-
-// setRequestFuncs appends funcs which return real data inside request processing
-func setRequestFuncs(funcs template.FuncMap, ctx *gin.Context) {
-	funcs["data"] = func() interface{} { return samplemeta.Data }
-	funcs["request"] = func() interface{} { return ctx.Request }
-	funcs["param"] = func(key string) string { return ctx.Param(key) }
 }
